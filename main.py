@@ -150,7 +150,7 @@ async def load_models():
     hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-1.1-2b-it") 
     
     # 1. Pull the secret token from the Hugging Face Space environment
-    hf_token = os.environ.get("HF_TOKEN")
+    hf_token = os.environ.get("gemmaTester") or os.environ.get("HF_TOKEN")
     
     try:
         # 2. Pass the token into the tokenizer
