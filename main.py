@@ -358,6 +358,10 @@ def parse_vision_output(vision_text):
 
 # ── API Endpoints ──────────────────────────────────────────
 
+@app.get("/")
+async def root():
+    return {"status": "GemmaOpt API is running and ready!"}
+
 class OptimizeRequest(pydantic.BaseModel):
     model_name: str
     batch_size: int
