@@ -146,19 +146,25 @@ async def load_models():
     except Exception as e:
         print(f"⚠️ Warning: Failed to load XGBoost models: {e}")
 
-    print("Loading Gemma 4 model...")
-    # HF_TOKEN must be set in the environment or Hugging Face CLI should be logged in
-    # The Kaggle notebook used 'google/gemma-4-e4b-it' (or similar, it was a local path)
-    # We will use google/gemma-2-2b-it or the closest available Gemma model on HF hub as gemma-4 might be an internal/early access name. 
-    # For now, we specify google/gemma-7b-it or user can override with environment variable.
-    hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-1.1-2b-it") # fallback, user can configure
+    print("Loading Gemma model...")
+    hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-1.1-2b-it") 
+    
+    # 1. Pull the secret token from the Hugging Face Space environment
+    hf_token = os.environ.get("HF_TOKEN")
     
     try:
-        tokenizer = AutoTokenizer.from_pretrained(hf_model_id)
+        # 2. Pass the token into the tokenizer
+        tokenizer = AutoTokenizer.from_pretrained(
+            hf_model_id, 
+            token=hf_token
+        )
+        
+        # 3. Pass the token into the model
         gemma = AutoModelForCausalLM.from_pretrained(
             hf_model_id,
             torch_dtype=torch.bfloat16,
-            device_map="auto"
+            device_map="auto",
+            token=hf_token
         )
         gemma.eval()
         print("✅ Gemma loaded successfully")
