@@ -133,7 +133,7 @@ le_model_enc = None
 le_gpu_enc = None
 le_target = None
 hf_client = None
-hf_model_id = "google/gemma-1.1-2b-it" # Fallback to known working model
+hf_model_id = "Qwen/Qwen2.5-7B-Instruct" # Supported by free Inference API
 
 @app.on_event("startup")
 async def load_models():
