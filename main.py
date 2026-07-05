@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 import datetime
 from security_pipeline import sanitizer, security_wal
 from fastapi.middleware.cors import CORSMiddleware
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from huggingface_hub import InferenceClient
 from PIL import Image
 import io
 import pydantic
@@ -133,15 +133,15 @@ model_xgb = None
 le_model_enc = None
 le_gpu_enc = None
 le_target = None
-tokenizer = None
-gemma = None
+hf_client = None
+hf_model_id = "google/gemma-2-2b-it" # Force supported model for Inference API
 
 @app.on_event("startup")
 async def load_models():
     # Initialize Database
     models.Base.metadata.create_all(bind=database.engine)
     
-    global model_xgb, le_model_enc, le_gpu_enc, le_target, tokenizer, gemma
+    global model_xgb, le_model_enc, le_gpu_enc, le_target, hf_client, hf_model_id
     
     print("Loading XGBoost models...")
     models_dir = os.path.join(os.path.dirname(__file__), "models")
@@ -154,30 +154,16 @@ async def load_models():
     except Exception as e:
         print(f"⚠️ Warning: Failed to load XGBoost models: {e}")
 
-    print("Loading Gemma model...")
-    hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-4-E2B-it") 
-    
-    # 1. Pull the secret token from the Hugging Face Space environment
+    print("Initializing Hugging Face Inference API Client...")
     hf_token = os.environ.get("gemmaTester") or os.environ.get("HF_TOKEN")
-    
-    try:
-        # 2. Pass the token into the tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(
-            hf_model_id, 
-            token=hf_token
-        )
-        
-        # 3. Pass the token into the model
-        gemma = AutoModelForCausalLM.from_pretrained(
-            hf_model_id,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-            token=hf_token
-        )
-        gemma.eval()
-        print("✅ Gemma loaded successfully")
-    except Exception as e:
-        print(f"⚠️ Warning: Failed to load Gemma model: {e}")
+    if not hf_token:
+        print("⚠️ Warning: HF_TOKEN not found in environment!")
+    else:
+        try:
+            hf_client = InferenceClient(token=hf_token)
+            print("✅ Hugging Face Client initialized successfully")
+        except Exception as e:
+            print(f"⚠️ Warning: Failed to initialize HF Client: {e}")
 
 
 # ── Logic Functions ────────────────────────────────────────
@@ -210,12 +196,10 @@ def predict_bottleneck(model_name, batch_size, precision, gpu_name, vram_gb, ban
     return bottleneck, confidence
 
 def generate_fix(model_name, batch_size, precision, gpu_name, vram_gb, bottleneck, confidence, peak_vram_gb, step_time_ms):
-    if gemma is None or tokenizer is None:
-        return "Fix generation unavailable (Gemma model not loaded)."
+    if hf_client is None:
+        return "Fix generation unavailable (HF Client not initialized)."
         
-    chat = [{
-        "role": "user",
-        "content": f"""You are a senior GPU optimization engineer at NVIDIA.
+    prompt = f"""You are a senior GPU optimization engineer at NVIDIA.
 
 A researcher is training {model_name} with batch size {batch_size} in {precision} on {gpu_name} ({vram_gb}GB VRAM, {peak_vram_gb}GB peak usage, {step_time_ms}ms per step).
 
@@ -224,39 +208,32 @@ Diagnostic: {bottleneck} at {confidence}% confidence.
 [WHY] Explain what is happening at the hardware level. 3 sentences max.
 [FIX] Production PyTorch code using torch.utils.checkpoint or torch.autocast. No generic advice.
 [LESSON] One sentence summary of the optimization concept."""
-    }]
-
-    inputs = tokenizer.apply_chat_template(
-        chat, return_tensors="pt", return_dict=True, add_generation_prompt=True
-    ).to(gemma.device)
-
-    with torch.inference_mode():
-        outputs = gemma.generate(
-            **inputs,
-            max_new_tokens=250,
-            do_sample=False,
-            repetition_penalty=1.1,
-            eos_token_id=tokenizer.eos_token_id,
-            pad_token_id=tokenizer.eos_token_id
-        )
-
-    response = tokenizer.decode(
-        outputs[0][inputs["input_ids"].shape[1]:],
-        skip_special_tokens=True
-    ).strip()
     
+    messages = [{"role": "user", "content": prompt}]
+    
+    try:
+        response = hf_client.chat_completion(
+            messages=messages,
+            model=hf_model_id,
+            max_tokens=250,
+            temperature=0.1
+        )
+        reply = response.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"API Error in generate_fix: {e}")
+        return "Error generating fix via API."
+        
     # Cleanup formatting
-    response = response.replace(".>", ".").replace(">", "")
-    response = re.sub(r'_[^}]*}', '', response)
-    response = re.sub(r'\$[^$]*\$', '', response)
-    response = re.sub(r'\}[^.]*$', '.', response)
-    response = re.sub(r'\{[^}]*$', '', response)
-    response = re.sub(r'\.\.$', '.', response)
-    response = re.sub(r'\s+and\s*$', '.', response)
-    if not response.endswith('.'):
-        response = re.sub(r'\s+\w+\s*$', '.', response)
-    response = response.strip()
-    return response
+    reply = reply.replace(".>", ".").replace(">", "")
+    reply = re.sub(r'_[^}]*}', '', reply)
+    reply = re.sub(r'\$[^$]*\$', '', reply)
+    reply = re.sub(r'\}[^.]*$', '.', reply)
+    reply = re.sub(r'\{[^}]*$', '', reply)
+    reply = re.sub(r'\.\.$', '.', reply)
+    reply = re.sub(r'\s+and\s*$', '.', reply)
+    if not reply.endswith('.'):
+        reply = re.sub(r'\s+\w+\s*$', '.', reply)
+    return reply.strip()
 
 def extract_config_from_image(image_bytes):
     try:
@@ -269,8 +246,8 @@ def extract_config_from_image(image_bytes):
     if not text.strip():
         return "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: CUDA out of memory"
         
-    if gemma is None or tokenizer is None:
-        return "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: Gemma model not loaded for parsing."
+    if hf_client is None:
+        return "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: HF Client not initialized."
 
     prompt = f"""Extract from this crash log:
 {text[:500]}
@@ -282,26 +259,21 @@ PRECISION: <FP32 or FP16>
 GPU: <gpu name>
 ERROR: <one line>"""
 
-    chat = [{"role": "user", "content": prompt}]
-    inputs = tokenizer.apply_chat_template(
-        chat, return_tensors="pt", return_dict=True, add_generation_prompt=True
-    ).to(gemma.device)
-
-    with torch.inference_mode():
-        outputs = gemma.generate(
-            **inputs,
-            max_new_tokens=60,
-            do_sample=False,
-            eos_token_id=tokenizer.eos_token_id,
-            pad_token_id=tokenizer.eos_token_id
+    messages = [{"role": "user", "content": prompt}]
+    
+    try:
+        response = hf_client.chat_completion(
+            messages=messages,
+            model=hf_model_id,
+            max_tokens=60,
+            temperature=0.1
         )
+        reply = response.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"API Error in extract_config: {e}")
+        reply = ""
 
-    response = tokenizer.decode(
-        outputs[0][inputs["input_ids"].shape[1]:],
-        skip_special_tokens=True
-    ).strip()
-
-    return response if response else "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: CUDA out of memory"
+    return reply if reply else "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: CUDA out of memory"
 
 def parse_vision_output(vision_text):
     defaults = {"model": "bert_base", "batch_size": 512, "precision": "FP32", "gpu": "T4 (Kaggle/Colab Free)"}

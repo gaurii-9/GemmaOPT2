@@ -1,9 +1,7 @@
 fastapi
 uvicorn[standard]
 python-multipart
-transformers
-torch
-accelerate
+huggingface_hub
 xgboost
 pandas
 scikit-learn
