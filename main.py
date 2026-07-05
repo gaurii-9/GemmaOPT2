@@ -270,9 +270,9 @@ ERROR: <one line>"""
         reply = response.choices[0].message.content.strip()
     except Exception as e:
         print(f"API Error in extract_config: {e}")
-        reply = ""
+        return f"API Error: {str(e)}"
 
-    return reply if reply else "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: CUDA out of memory"
+    return reply
 
 def parse_vision_output(vision_text):
     defaults = {"model": "bert_base", "batch_size": 512, "precision": "FP32", "gpu": "T4 (Kaggle/Colab Free)"}
