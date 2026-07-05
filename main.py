@@ -1,6 +1,5 @@
 import os
 import joblib
-import torch
 import pandas as pd
 import re
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Depends
