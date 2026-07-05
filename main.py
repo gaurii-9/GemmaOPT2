@@ -329,10 +329,10 @@ def parse_vision_output(vision_text):
     gpu_raw   = parsed.get("GPU", "").lower()
 
     return {
-        "model"      : next((v for k, v in model_map_vision.items() if k in model_raw), "bert_base"),
+        "model_name" : next((v for k, v in model_map_vision.items() if k in model_raw), "bert_base"),
         "batch_size" : int(parsed["BATCH_SIZE"]) if parsed.get("BATCH_SIZE", "").isdigit() else 512,
         "precision"  : parsed.get("PRECISION", "FP32") if parsed.get("PRECISION") in ["FP32", "FP16", "BF16"] else "FP32",
-        "gpu"        : next((v for k, v in gpu_map_vision.items() if k in gpu_raw), "T4 (Kaggle/Colab Free)")
+        "gpu_name"   : next((v for k, v in gpu_map_vision.items() if k in gpu_raw), "T4 (Kaggle/Colab Free)")
     }
 
 # ── API Endpoints ──────────────────────────────────────────
