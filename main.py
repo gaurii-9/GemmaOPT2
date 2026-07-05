@@ -133,7 +133,7 @@ le_model_enc = None
 le_gpu_enc = None
 le_target = None
 hf_client = None
-hf_model_id = "google/gemma-2-2b-it" # Force supported model for Inference API
+hf_model_id = "google/gemma-1.1-2b-it" # Fallback to known working model
 
 @app.on_event("startup")
 async def load_models():
@@ -220,7 +220,7 @@ Diagnostic: {bottleneck} at {confidence}% confidence.
         reply = response.choices[0].message.content.strip()
     except Exception as e:
         print(f"API Error in generate_fix: {e}")
-        return "Error generating fix via API."
+        return f"Error generating fix via API: {str(e)}"
         
     # Cleanup formatting
     reply = reply.replace(".>", ".").replace(">", "")
