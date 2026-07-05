@@ -11,3 +11,5 @@ joblib
 pillow
 pytesseract
 pydantic
+sqlalchemy
+python-dotenv

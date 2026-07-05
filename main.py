@@ -3,7 +3,12 @@ import joblib
 import torch
 import pandas as pd
 import re
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Depends
+import database
+import models
+from sqlalchemy.orm import Session
+import datetime
+from security_pipeline import sanitizer, security_wal
 from fastapi.middleware.cors import CORSMiddleware
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from PIL import Image
@@ -133,6 +138,9 @@ gemma = None
 
 @app.on_event("startup")
 async def load_models():
+    # Initialize Database
+    models.Base.metadata.create_all(bind=database.engine)
+    
     global model_xgb, le_model_enc, le_gpu_enc, le_target, tokenizer, gemma
     
     print("Loading XGBoost models...")
@@ -368,8 +376,55 @@ class OptimizeRequest(pydantic.BaseModel):
     precision: str
     gpu_name: str
 
+def log_optimization_request(db: Session, request_data: dict, response_data: dict):
+    sanitized_fix = sanitizer.sanitize(response_data.get("fix", ""))
+    
+    log_payload = {
+        "model_name": request_data["model_name"],
+        "batch_size": request_data["batch_size"],
+        "precision": request_data["precision"],
+        "gpu_name": request_data["gpu_name"],
+        "predicted_bottleneck": response_data["bottleneck"],
+        "confidence": response_data["confidence"],
+        "generated_fix": sanitized_fix,
+        "telemetry_vram_gb": response_data["telemetry"]["vram_gb"],
+        "telemetry_bandwidth": response_data["telemetry"]["bandwidth_gbs"],
+        "telemetry_peak_vram_gb": response_data["telemetry"]["peak_vram_gb"],
+        "telemetry_step_time_ms": response_data["telemetry"]["step_time_ms"],
+        "timestamp": datetime.datetime.utcnow().isoformat()
+    }
+    
+    # 1. Write to WAL first (Air-gapped Immutable Store)
+    security_wal.append(log_payload)
+    
+    # 2. Persist to DB
+    db_log = models.OptimizationLog(
+        model_name=log_payload["model_name"],
+        batch_size=log_payload["batch_size"],
+        precision=log_payload["precision"],
+        gpu_name=log_payload["gpu_name"],
+        predicted_bottleneck=log_payload["predicted_bottleneck"],
+        confidence=log_payload["confidence"],
+        generated_fix=log_payload["generated_fix"],
+        telemetry_vram_gb=log_payload["telemetry_vram_gb"],
+        telemetry_bandwidth=log_payload["telemetry_bandwidth"],
+        telemetry_peak_vram_gb=log_payload["telemetry_peak_vram_gb"],
+        telemetry_step_time_ms=log_payload["telemetry_step_time_ms"]
+    )
+    
+    try:
+        db.add(db_log)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"Database insertion failed: {e}")
+
 @app.post("/api/optimize")
-async def optimize_endpoint(request: OptimizeRequest):
+async def optimize_endpoint(
+    request: OptimizeRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(database.get_db)
+):
     if not model_xgb:
         raise HTTPException(status_code=503, detail="XGBoost model not loaded")
         
@@ -382,18 +437,36 @@ async def optimize_endpoint(request: OptimizeRequest):
     peak_vram_gb = (batch_size / 512) * 14.2
     step_time_ms = (batch_size / 512) * 11529
 
-    bottleneck, confidence = predict_bottleneck(
-        model_name, batch_size, precision, gpu_name, vram_gb, bandwidth_gbs, peak_vram_gb
-    )
+    # Priority 1: Telemetry Partition (The Moat)
+    verified_log = db.query(models.OptimizationLog).filter(
+        models.OptimizationLog.model_name == model_name,
+        models.OptimizationLog.batch_size == batch_size,
+        models.OptimizationLog.precision == precision,
+        models.OptimizationLog.gpu_name == gpu_name,
+        models.OptimizationLog.user_feedback == "thumbs_up"
+    ).order_by(models.OptimizationLog.id.desc()).first()
 
-    fix = generate_fix(
-        model_name, batch_size, precision, gpu_name, vram_gb,
-        bottleneck, confidence, peak_vram_gb, step_time_ms
-    )
+    is_telemetry_cache = False
+
+    if verified_log:
+        bottleneck = verified_log.predicted_bottleneck
+        confidence = verified_log.confidence
+        fix = verified_log.generated_fix
+        is_telemetry_cache = True
+    else:
+        # Priority 2: Synthetic Partition
+        bottleneck, confidence = predict_bottleneck(
+            model_name, batch_size, precision, gpu_name, vram_gb, bandwidth_gbs, peak_vram_gb
+        )
+
+        fix = generate_fix(
+            model_name, batch_size, precision, gpu_name, vram_gb,
+            bottleneck, confidence, peak_vram_gb, step_time_ms
+        )
     
     optimized_gpu = gpu_downgrade.get(gpu_name, gpu_name)
 
-    return {
+    response_data = {
         "bottleneck": bottleneck,
         "confidence": confidence,
         "fix": fix,
@@ -402,9 +475,34 @@ async def optimize_endpoint(request: OptimizeRequest):
             "peak_vram_gb": peak_vram_gb,
             "bandwidth_gbs": bandwidth_gbs,
             "step_time_ms": step_time_ms,
-            "optimized_gpu": optimized_gpu
+            "optimized_gpu": optimized_gpu,
+            "is_telemetry_cache": is_telemetry_cache
         }
     }
+    
+    # Securely log to database in the background
+    background_tasks.add_task(
+        log_optimization_request,
+        db,
+        request.dict(),
+        response_data
+    )
+
+    return response_data
+
+class FeedbackRequest(pydantic.BaseModel):
+    log_id: int
+    feedback: str
+
+@app.post("/api/feedback")
+async def feedback_endpoint(request: FeedbackRequest, db: Session = Depends(database.get_db)):
+    log_entry = db.query(models.OptimizationLog).filter(models.OptimizationLog.id == request.log_id).first()
+    if not log_entry:
+        raise HTTPException(status_code=404, detail="Log entry not found")
+    
+    log_entry.user_feedback = request.feedback
+    db.commit()
+    return {"success": True, "message": "Feedback recorded"}
 
 @app.post("/api/vision")
 async def vision_endpoint(file: UploadFile = File(...)):
