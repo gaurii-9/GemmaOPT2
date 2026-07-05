@@ -155,7 +155,7 @@ async def load_models():
         print(f"⚠️ Warning: Failed to load XGBoost models: {e}")
 
     print("Loading Gemma model...")
-    hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-4-E4B-it") 
+    hf_model_id = os.getenv("GEMMA_MODEL_ID", "google/gemma-4-E2B-it") 
     
     # 1. Pull the secret token from the Hugging Face Space environment
     hf_token = os.environ.get("gemmaTester") or os.environ.get("HF_TOKEN")
