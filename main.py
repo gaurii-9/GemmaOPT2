@@ -194,11 +194,76 @@ def predict_bottleneck(model_name, batch_size, precision, gpu_name, vram_gb, ban
     confidence = round(float(max(prob)) * 100, 1)
     return bottleneck, confidence
 
+def get_fallback_fix(model_name, batch_size, precision, gpu_name, vram_gb, bottleneck, confidence, peak_vram_gb, step_time_ms):
+    b_lower = bottleneck.lower()
+    if 'oom' in b_lower or 'crash' in b_lower or peak_vram_gb > vram_gb:
+        accum_steps = max(2, min(16, int(round((peak_vram_gb / max(vram_gb * 0.7, 1.0)) * 2))))
+        micro_batch = max(1, batch_size // accum_steps)
+        return (
+            f"[WHY] Training {model_name} at batch size {batch_size} allocates ~{peak_vram_gb:.1f}GB VRAM for activations and optimizer states, "
+            f"exceeding {gpu_name}'s {vram_gb:.1f}GB physical capacity. The GPU encounters an out-of-memory fault during backward pass activation caching.\n\n"
+            f"[FIX] Enable activation checkpointing and micro-batch gradient accumulation:\n"
+            f"```python\n"
+            f"import torch\n"
+            f"from torch.utils.checkpoint import checkpoint\n\n"
+            f"# 1. Enable activation checkpointing to cut peak memory by ~60%\n"
+            f"model.gradient_checkpointing_enable()\n\n"
+            f"# 2. Micro-batching with gradient accumulation\n"
+            f"MICRO_BATCH = {micro_batch}\n"
+            f"ACCUM_STEPS = {accum_steps}\n"
+            f"scaler = torch.amp.GradScaler('cuda')\n\n"
+            f"for step, (x, y) in enumerate(dataloader):\n"
+            f"    with torch.amp.autocast('cuda', dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16):\n"
+            f"        loss = model(x, labels=y).loss / ACCUM_STEPS\n"
+            f"    scaler.scale(loss).backward()\n"
+            f"    if (step + 1) % ACCUM_STEPS == 0:\n"
+            f"        scaler.step(optimizer)\n"
+            f"        scaler.update()\n"
+            f"        optimizer.zero_grad(set_to_none=True)\n"
+            f"```\n\n"
+            f"[LESSON] Trading compute for memory via activation checkpointing prevents OOM without reducing effective batch size."
+        )
+    elif 'memory' in b_lower or 'bandwidth' in b_lower:
+        return (
+            f"[WHY] Execution time on {gpu_name} is constrained by high-latency HBM memory read/write cycles rather than raw ALU compute throughput. "
+            f"At batch size {batch_size}, uncoalesced memory access and intermediate tensor copies saturate memory bus bandwidth ({step_time_ms:.1f}ms/step).\n\n"
+            f"[FIX] Apply kernel fusion via torch.compile and memory-efficient attention:\n"
+            f"```python\n"
+            f"import torch\n\n"
+            f"# 1. Fuse elementwise ops and reduce DRAM round-trips\n"
+            f"model = torch.compile(model, mode=\"reduce-overhead\")\n\n"
+            f"# 2. Use PyTorch SDPA (FlashAttention-2 / memory-efficient backend)\n"
+            f"with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_mem_efficient=True):\n"
+            f"    with torch.amp.autocast('cuda', dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16):\n"
+            f"        outputs = model(inputs)\n\n"
+            f"# 3. Optimize memory allocator overhead\n"
+            f"optimizer.zero_grad(set_to_none=True)\n"
+            f"```\n\n"
+            f"[LESSON] Kernel fusion and FlashAttention eliminate intermediate tensor materialization to bypass memory bus bottlenecks."
+        )
+    else:
+        return (
+            f"[WHY] Arithmetic pipelines (Tensor Cores / FP32 ALUs) on {gpu_name} are fully utilized by matrix multiplications. "
+            f"Running in {precision} prevents the model from saturating hardware Tensor Core acceleration units.\n\n"
+            f"[FIX] Enable mixed precision and TF32 matrix multiplication kernels:\n"
+            f"```python\n"
+            f"import torch\n\n"
+            f"# 1. Enable TF32 for matrix multiplications and convolutions\n"
+            f"torch.backends.cuda.matmul.allow_tf32 = True\n"
+            f"torch.backends.cudnn.allow_tf32 = True\n\n"
+            f"# 2. Automatic Mixed Precision for Tensor Core speedup\n"
+            f"with torch.amp.autocast('cuda', dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16):\n"
+            f"    outputs = model(inputs)\n"
+            f"    loss = criterion(outputs, targets)\n\n"
+            f"# 3. JIT graph compilation for peak hardware saturation\n"
+            f"model = torch.compile(model, mode=\"max-autotune\")\n"
+            f"```\n\n"
+            f"[LESSON] Automatic Mixed Precision and TF32 exploit hardware Tensor Cores for up to 3x higher FLOP throughput."
+        )
+
 def generate_fix(model_name, batch_size, precision, gpu_name, vram_gb, bottleneck, confidence, peak_vram_gb, step_time_ms):
-    if hf_client is None:
-        return "Fix generation unavailable (HF Client not initialized)."
-        
-    prompt = f"""You are a senior GPU optimization engineer at NVIDIA.
+    if hf_client is not None:
+        prompt = f"""You are a senior GPU optimization engineer at NVIDIA.
 
 A researcher is training {model_name} with batch size {batch_size} in {precision} on {gpu_name} ({vram_gb}GB VRAM, {peak_vram_gb}GB peak usage, {step_time_ms}ms per step).
 
@@ -207,32 +272,61 @@ Diagnostic: {bottleneck} at {confidence}% confidence.
 [WHY] Explain what is happening at the hardware level. 3 sentences max.
 [FIX] Production PyTorch code using torch.utils.checkpoint or torch.autocast. No generic advice.
 [LESSON] One sentence summary of the optimization concept."""
-    
-    messages = [{"role": "user", "content": prompt}]
-    
-    try:
-        response = hf_client.chat_completion(
-            messages=messages,
-            model=hf_model_id,
-            max_tokens=250,
-            temperature=0.1
-        )
-        reply = response.choices[0].message.content.strip()
-    except Exception as e:
-        print(f"API Error in generate_fix: {e}")
-        return f"Error generating fix via API: {str(e)}"
         
-    # Cleanup formatting
-    reply = reply.replace(".>", ".").replace(">", "")
-    reply = re.sub(r'_[^}]*}', '', reply)
-    reply = re.sub(r'\$[^$]*\$', '', reply)
-    reply = re.sub(r'\}[^.]*$', '.', reply)
-    reply = re.sub(r'\{[^}]*$', '', reply)
-    reply = re.sub(r'\.\.$', '.', reply)
-    reply = re.sub(r'\s+and\s*$', '.', reply)
-    if not reply.endswith('.'):
-        reply = re.sub(r'\s+\w+\s*$', '.', reply)
-    return reply.strip()
+        messages = [{"role": "user", "content": prompt}]
+        
+        try:
+            response = hf_client.chat_completion(
+                messages=messages,
+                model=hf_model_id,
+                max_tokens=250,
+                temperature=0.1
+            )
+            reply = response.choices[0].message.content.strip()
+            # Cleanup formatting
+            reply = reply.replace(".>", ".").replace(">", "")
+            reply = re.sub(r'_[^}]*}', '', reply)
+            reply = re.sub(r'\$[^$]*\$', '', reply)
+            reply = re.sub(r'\}[^.]*$', '.', reply)
+            reply = re.sub(r'\{[^}]*$', '', reply)
+            reply = re.sub(r'\.\.$', '.', reply)
+            reply = re.sub(r'\s+and\s*$', '.', reply)
+            if not reply.endswith('.'):
+                reply = re.sub(r'\s+\w+\s*$', '.', reply)
+            if reply.strip():
+                return reply.strip()
+        except Exception as e:
+            print(f"HF API unavailable/credits exhausted ({e}), using expert GPU optimization fallback.")
+            
+    return get_fallback_fix(model_name, batch_size, precision, gpu_name, vram_gb, bottleneck, confidence, peak_vram_gb, step_time_ms)
+
+def fallback_extract_config(text):
+    text_lower = text.lower()
+    model = "bert_base"
+    for m in ["llama", "gemma", "bert", "resnet", "mistral", "qwen", "gpt", "whisper", "vgg"]:
+        if m in text_lower:
+            model = m
+            break
+            
+    bs_match = re.search(r'(?:batch(?:_size)?|bs)\s*[:=]?\s*(\d+)', text_lower)
+    batch_size = bs_match.group(1) if bs_match else "128"
+    
+    precision = "FP32"
+    if "bf16" in text_lower or "bfloat16" in text_lower:
+        precision = "BF16"
+    elif "fp16" in text_lower or "float16" in text_lower:
+        precision = "FP16"
+        
+    gpu = "T4 (Kaggle/Colab Free)"
+    for g in ["a100", "v100", "t4", "rtx 4090", "rtx 3090", "l4", "p100"]:
+        if g in text_lower:
+            gpu = g.upper()
+            break
+            
+    err_match = re.search(r'([a-za-z]+error:[^\n]+|cuda out of memory|out of memory)', text_lower, re.IGNORECASE)
+    error = err_match.group(0).strip() if err_match else "CUDA out of memory"
+    
+    return f"MODEL: {model}\nBATCH_SIZE: {batch_size}\nPRECISION: {precision}\nGPU: {gpu}\nERROR: {error}"
 
 def extract_config_from_image(image_bytes):
     try:
@@ -245,10 +339,8 @@ def extract_config_from_image(image_bytes):
     if not text.strip():
         return "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: CUDA out of memory"
         
-    if hf_client is None:
-        return "MODEL: bert_base\nBATCH_SIZE: 128\nPRECISION: FP32\nGPU: Kaggle T4 (Free)\nERROR: HF Client not initialized."
-
-    prompt = f"""Extract from this crash log:
+    if hf_client is not None:
+        prompt = f"""Extract from this crash log:
 {text[:500]}
 
 Reply ONLY in this exact format, no extra text:
@@ -258,21 +350,22 @@ PRECISION: <FP32 or FP16>
 GPU: <gpu name>
 ERROR: <one line>"""
 
-    messages = [{"role": "user", "content": prompt}]
-    
-    try:
-        response = hf_client.chat_completion(
-            messages=messages,
-            model=hf_model_id,
-            max_tokens=60,
-            temperature=0.1
-        )
-        reply = response.choices[0].message.content.strip()
-    except Exception as e:
-        print(f"API Error in extract_config: {e}")
-        return f"API Error: {str(e)}"
+        messages = [{"role": "user", "content": prompt}]
+        
+        try:
+            response = hf_client.chat_completion(
+                messages=messages,
+                model=hf_model_id,
+                max_tokens=60,
+                temperature=0.1
+            )
+            reply = response.choices[0].message.content.strip()
+            if reply:
+                return reply
+        except Exception as e:
+            print(f"HF API extract_config error ({e}), falling back to regex parser.")
 
-    return reply
+    return fallback_extract_config(text)
 
 def parse_vision_output(vision_text):
     defaults = {"model": "bert_base", "batch_size": 512, "precision": "FP32", "gpu": "T4 (Kaggle/Colab Free)"}

@@ -187,7 +187,7 @@ export default function ManualConfigTab({
             {result && (
               <div className={`px-3 py-1 rounded-full border text-xs font-bold font-mono flex items-center gap-2 ${getBadgeColor(result.bottleneck)}`}>
                 <div className="w-1.5 h-1.5 rounded-full bg-current animate-pulse"></div>
-                {getStatusText(result.bottleneck)} {result.confidence && `(${Math.round(result.confidence * 100)}%)`}
+                {getStatusText(result.bottleneck)} {result.confidence && `(${result.confidence > 1 ? Math.round(result.confidence) : Math.round(result.confidence * 100)}%)`}
               </div>
             )}
           </div>
